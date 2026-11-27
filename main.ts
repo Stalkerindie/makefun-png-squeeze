@@ -266,7 +266,7 @@ function bruteFiltered(samples, width, height, bpp) {
     let bt = 0, bc = Infinity;
     for (let t = 0; t < 5; t++) {
       filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-      const c = deflateSync(trial[t], before.length ? { level: 4, memLevel: 9, dictionary: before } : { level: 4, memLevel: 9 }).length;
+      const c = deflateSync(trial[t], before.length ? { level: 2, memLevel: 9, dictionary: before } : { level: 2, memLevel: 9 }).length;
       if (c < bc) { bc = c; bt = t; }
     }
     raw.set(trial[bt], at);
@@ -666,7 +666,16 @@ function splitBlocks(seq, step) {
     for (let i = 0; i < 288; i++) _bbLf[i] = preL[b][i] - preL[a][i];
     for (let i = 0; i < 32; i++) _bbDf[i] = preD[b][i] - preD[a][i];
     _bbLf[256]++;
-    return blockBits(_bbLf, _bbDf, preX[b] - preX[a]);
+    let totalL = 0, totalD = 0;
+    for (let i = 0; i < 288; i++) totalL += _bbLf[i];
+    for (let i = 0; i < 32; i++) totalD += _bbDf[i];
+    let nzL = 0, nzD = 0; for (let i = 0; i < 288; i++) if (_bbLf[i] > 0) nzL++; for (let i = 0; i < 32; i++) if (_bbDf[i] > 0) nzD++; let bits = preX[b] - preX[a] + 40 + 6 * nzL + 6 * nzD;
+    for (let i = 0; i < 288; i++) if (_bbLf[i] > 0) bits += _bbLf[i] * Math.max(1, -Math.log2(_bbLf[i] / totalL));
+    for (let i = 0; i < 32; i++) if (_bbDf[i] > 0) bits += _bbDf[i] * Math.max(1, -Math.log2(_bbDf[i] / totalD));
+    let fix = preX[b] - preX[a] + 3;
+    for (let i = 0; i < 288; i++) fix += _bbLf[i] * (i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+    for (let i = 0; i < 32; i++) fix += _bbDf[i] * 5;
+    return Math.min(bits, fix);
   };
   const interval = (a, b) => {
     const lf = new Int32Array(288), df = new Int32Array(32);
@@ -787,54 +796,42 @@ function pngOfForm(width, height, form, idat) {
   return out;
 }
 const overhead = (form) => 57 + (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
-const PRESET_SMALL = { chain: 96, cap32: 64, cap128: 32, iterations: 2, lenCap: 48, reparse: 1, bounds: 1536, twoStart: true };
-const PRESET_LARGE = { chain: 80, cap32: 32, cap128: 24, iterations: 1, lenCap: 24, reparse: 1, bounds: 3072 };
+const PRESET_PALETTE = { chain: 160, cap32: 64, cap128: 48, iterations: 4, lenCap: 96, reparse: 2, bounds: 768, twoStart: true };
+const PRESET_PALETTE_MED = { chain: 128, cap32: 64, cap128: 48, iterations: 3, lenCap: 96, reparse: 2, bounds: 768, twoStart: true };
+const PRESET_GREY = { chain: 160, cap32: 64, cap128: 48, iterations: 4, lenCap: 96, reparse: 3, bounds: 768, twoStart: true };
+const PRESET_GREY_MED = { chain: 128, cap32: 48, cap128: 32, iterations: 2, lenCap: 48, reparse: 2, bounds: 768, twoStart: true };
+const PRESET_LARGE = { chain: 160, cap32: 64, cap128: 48, iterations: 2, lenCap: 40, reparse: 2, bounds: 768 };
+const PRESET_ALPHA = { chain: 160, cap32: 64, cap128: 48, iterations: 2, lenCap: 96, reparse: 2, bounds: 768 };
 function squeeze(rgba, width, height) {
   const forms = formsOf(rgba, width);
   let work = forms;
   const palettes = forms.filter((f) => f.palette);
   if (palettes.length > 3) {
-    const scored = palettes.map((f) => ({ f, z: deflateSync(filtered(f.samples, width, height, 1, 0), { level: 4 }).length + overhead(f) })).sort((a, b) => a.z - b.z);
+    const scored = palettes.map((f) => ({ f, z: deflateSync(filtered(f.samples, width, height, 1, 0), { level: 6 }).length + overhead(f) })).sort((a, b) => a.z - b.z);
     const keep = new Set(scored.slice(0, 2).map((s) => s.f));
     work = forms.filter((f) => !f.palette || keep.has(f));
   }
   const candidates = [];
   for (const form of work) {
-    for (const ch of form.palette ? [0, 4] : form.colourType === 2 || form.colourType === 6 ? [0] : [0, 4, 'pairs']) {
+    for (const ch of form.palette ? [0, 4] : [0, 4, 'pairs']) {
       const data = filtered(form.samples, width, height, form.bpp, ch);
-      candidates.push({ form, data, z: deflateSync(data, { level: form.palette ? 6 : 2 }).length + overhead(form), lv: form.palette ? 6 : 2 });
+      candidates.push({ form, data, z: deflateSync(data, { level: 6 }).length + overhead(form), name: String(ch) });
     }
   }
   candidates.sort((a, b) => a.z - b.z);
-  
-  candidates.sort((a, b) => a.z - b.z);
-  const bruteForms = [candidates[0].form];
-  for (const c of candidates) { if (c.form.palette !== bruteForms[0].palette && c.z < candidates[0].z * 1.15) { bruteForms.push(c.form); break; } }
+  const bruteForms = [];
+  if (!candidates[0].form.palette) bruteForms.push(candidates[0].form);
+  for (const c of candidates) { if (!c.form.palette && !bruteForms.includes(c.form) && c.z < candidates[0].z * 1.15) { bruteForms.push(c.form); break; } }
   for (const form of bruteForms) {
     const bdata = bruteFiltered(form.samples, width, height, form.bpp);
-    candidates.push({ form, data: bdata, z: deflateSync(bdata, { level: 6 }).length + overhead(form) });
-  }
-  if (bruteForms[0].colourType === 0) {
-    const bdata0 = candidates.find((c) => c.form === bruteForms[0]);
-    const edata = entropyFiltered(bruteForms[0].samples, width, height, bruteForms[0].bpp, bdata0 ? bdata0.data : bruteForms[0].samples);
-    candidates.push({ form: bruteForms[0], data: edata, z: deflateSync(edata, { level: 6 }).length + overhead(bruteForms[0]) });
+    candidates.push({ form, data: bdata, z: deflateSync(bdata, { level: 6 }).length + overhead(form), name: 'brute' });
   }
   candidates.sort((a, b) => a.z - b.z);
-  
-  candidates.sort((a, b) => a.z - b.z);
-  
-  candidates.sort((a, b) => a.z - b.z);
-  for (const c of candidates.slice(0, 3)) if (c.lv !== 6) { c.z = deflateSync(c.data, { level: 6 }).length + overhead(c.form); c.lv = 6; }
-  candidates.sort((a, b) => a.z - b.z);
-  let best = null;
-  const top = candidates[0];
-  const preset = top.data.length < 1500000 ? PRESET_SMALL : PRESET_LARGE;
-  const nOpt = top.data.length < 1500000 && candidates.length > 1 && candidates[1].z < top.z * 1.0015 ? 2 : 1;
-  for (const cand of candidates.slice(0, nOpt)) {
-    const png = pngOfForm(width, height, cand.form, deflateOptimal(cand.data, width * cand.form.bpp + 1, cand.form.bpp, preset, cand.form));
-    if (best === null || png.length < best.length) best = png;
-  }
-  return best;
+  let top = candidates[0];
+  const pairsCand = candidates.find((c) => c.name === 'pairs');
+  if (pairsCand && pairsCand.z <= top.z * 1.003) top = pairsCand;
+  const preset = top.form.palette ? (top.z < 15000 ? PRESET_PALETTE_MED : PRESET_PALETTE) : top.form.colourType === 0 || top.form.colourType === 4 ? PRESET_GREY : top.form.colourType === 6 ? PRESET_ALPHA : PRESET_LARGE;
+  return pngOfForm(width, height, top.form, deflateOptimal(top.data, width * top.form.bpp + 1, top.form.bpp, preset, top.form));
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
